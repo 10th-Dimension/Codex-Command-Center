@@ -216,10 +216,10 @@ export function GitHubCommandPage({ data, section }: Readonly<{ data: GitHubData
     <section className="command-stat-grid github">
       <Metric label="Repository" text={repository?.name ?? "Unavailable"} />
       <Metric label="Default branch" text={repository?.defaultBranch ?? "Unavailable"} />
-      <Metric label="Open PRs" value={connectedLength(github.pullRequests)} />
-      <Metric label="Open issues" value={connectedLength(github.issues)} />
+      <Metric label="Open PRs" text={resultCountText(github.pullRequests)} note={resultScopeText(github.pullRequests)} />
+      <Metric label="Open issues" text={resultCountText(github.issues)} note={resultScopeText(github.issues)} />
       <Metric label="CI" text={build?.status ?? "Unavailable"} />
-      <Metric label="Branches" value={connectedLength(github.branches)} />
+      <Metric label="Branches" text={resultCountText(github.branches)} note={resultScopeText(github.branches)} />
     </section>
     <section className="command-primary-grid github">
       <Panel title="Latest commit" icon={GitCommitHorizontal}>{commit ? <Record title={commit.message} meta={`${commit.author} · ${formatAge(commit.committedAt)}`} /> : <EmptyState compact title="No commit returned" description="No recent commit is available." />}</Panel>
@@ -274,8 +274,40 @@ function Fact({ label, value, warning }: Readonly<{ label: string; value: string
 function Detail({ title, open, children }: Readonly<{ title: string; open?: boolean; children: React.ReactNode }>) { return <details className="command-detail" open={open}><summary>{title}<span>+</span></summary><div>{children}</div></details>; }
 function Record({ title, meta }: Readonly<{ title: string; meta: string }>) { return <div className="command-record"><b>{title}</b><span>{meta}</span></div>; }
 function Queue<T extends PullRequestRecord | IssueRecord>({ result, kind }: Readonly<{ result: DataResult<T[]>; kind: string }>) { return <CompactRecords result={result} select={(item) => ({ title: `${kind} #${item.number} · ${item.title}`, meta: `${item.author} · ${formatAge(item.updatedAt)}` })} />; }
-function CompactRecords<T>({ result, select }: Readonly<{ result: DataResult<T[]>; select: (item: T) => { title: string; meta: string } }>) { if (result.status === "unavailable") return <EmptyState compact description={result.reason} />; if (!result.data.length) return <EmptyState compact title="Nothing open" description="The provider returned no records for this section." />; return <div className="compact-list">{result.data.slice(0, 20).map((item, index) => { const record = select(item); return <div key={index}><span><b>{record.title}</b><small>{record.meta}</small></span></div>; })}</div>; }
-function connectedLength<T>(result: DataResult<T[]>) { return result.status === "connected" ? result.data.length : undefined; }
+function CompactRecords<T>({ result, select }: Readonly<{ result: DataResult<T[]>; select: (item: T) => { title: string; meta: string } }>) {
+  if (result.status === "unavailable") return <EmptyState compact description={result.reason} />;
+  const incomplete = resultIsIncomplete(result);
+  const visibleRecords = result.data.slice(0, 20);
+  return <>
+    <ResultScope result={result} visibleCount={visibleRecords.length} />
+    {result.data.length
+      ? <div className="compact-list">{visibleRecords.map((item, index) => { const record = select(item); return <div key={index}><span><b>{record.title}</b><small>{record.meta}</small></span></div>; })}</div>
+      : <EmptyState
+          compact
+          title={incomplete ? "No records in returned sample" : "Nothing open"}
+          description={incomplete ? "This bounded or partial response contains no records; additional records may exist." : "The provider returned no records for this section."}
+        />}
+  </>;
+}
+function ResultScope<T>({ result, visibleCount }: Readonly<{ result: Extract<DataResult<T[]>, { status: "connected" }>; visibleCount: number }>) {
+  const display = visibleCount < result.data.length
+    ? `Showing first ${visibleCount.toLocaleString("en-US")} of ${result.data.length.toLocaleString("en-US")} returned records.`
+    : `Showing ${result.data.length.toLocaleString("en-US")} returned record${result.data.length === 1 ? "" : "s"}.`;
+  return <div aria-label="Result bounds" className="result-scope"><b>{resultScopeLabel(result)}</b><span>{resultBoundaryText(result)}</span><small>{display}</small></div>;
+}
+function resultCountText<T>(result: DataResult<T[]>) { return result.status === "connected" ? `${resultIsIncomplete(result) ? "≥" : ""}${compactNumber(result.data.length)}` : undefined; }
+function resultIsIncomplete<T>(result: Extract<DataResult<T[]>, { status: "connected" }>) { return Boolean(result.meta?.bounds?.truncated || result.meta?.partial); }
+function resultScopeLabel<T>(result: Extract<DataResult<T[]>, { status: "connected" }>) { return resultIsIncomplete(result) ? "Lower-bound sample" : result.meta?.bounds ? "Bounded sample" : "Returned result"; }
+function resultBoundaryText<T>(result: Extract<DataResult<T[]>, { status: "connected" }>) {
+  const bounds = result.meta?.bounds;
+  const boundary = bounds ? `${bounds.description} Provider limit ${bounds.limit.toLocaleString("en-US")}; ${bounds.truncated ? "truncated" : "not truncated"}.` : "No provider bound was reported.";
+  const coverage = result.meta?.partial ? "Some configured targets did not return data." : "All configured targets returned data.";
+  return `${boundary} ${coverage}`;
+}
+function resultScopeText<T>(result: DataResult<T[]>) {
+  if (result.status === "unavailable") return undefined;
+  return `${resultScopeLabel(result)}. ${resultBoundaryText(result)}`;
+}
 function metricLabel(metric: { availability: string; value?: number }) { return metric.availability === "available" ? compactNumber(metric.value) : metric.availability === "no-samples" ? "No samples" : "Unavailable"; }
 function duration(value?: number) { return value === undefined ? "Unavailable" : value < 1_000 ? `${Math.round(value)}ms` : `${(value / 1_000).toFixed(1)}s`; }
 function formatAge(value?: string) { if (!value) return "Unavailable"; const age = Date.now() - Date.parse(value); if (!Number.isFinite(age)) return "Unavailable"; if (age < 60_000) return `${Math.max(0, Math.round(age / 1_000))}s ago`; if (age < 3_600_000) return `${Math.round(age / 60_000)}m ago`; if (age < 86_400_000) return `${Math.round(age / 3_600_000)}h ago`; return `${Math.round(age / 86_400_000)}d ago`; }
