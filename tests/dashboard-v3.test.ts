@@ -198,6 +198,29 @@ test("Codex page gates raw forensics and keeps the overview bounded", async () =
   assert.doesNotMatch(source, /subscription|plan limit|remaining credits/i);
 });
 
+test("GitHub counts and queues expose bounded and partial result state", async () => {
+  const source = await readFile(new URL("../src/components/dashboard/command-pages.tsx", import.meta.url), "utf8");
+  const githubPage = source.match(/export function GitHubCommandPage[\s\S]*?function GitHubSectionNav/)?.[0] ?? "";
+  const resultPresentation = source.match(/function CompactRecords[\s\S]*?function metricLabel/)?.[0] ?? "";
+
+  assert.match(githubPage, /resultCountText\(github\.pullRequests\)/);
+  assert.match(githubPage, /resultCountText\(github\.issues\)/);
+  assert.match(githubPage, /resultCountText\(github\.branches\)/);
+  assert.equal((githubPage.match(/<Queue result=\{github\./g) ?? []).length, 2);
+  assert.equal((githubPage.match(/<CompactRecords result=\{github\./g) ?? []).length, 3);
+  assert.match(resultPresentation, /result\.meta\?\.bounds\?\.truncated \|\| result\.meta\?\.partial/);
+  assert.match(resultPresentation, /resultIsIncomplete\(result\) \? "≥" : ""/);
+  assert.match(resultPresentation, /bounds\.description/);
+  assert.match(resultPresentation, /bounds\.limit/);
+  assert.match(resultPresentation, /not truncated/);
+  assert.match(resultPresentation, /Some configured targets did not return data/);
+  assert.match(resultPresentation, /All configured targets returned data/);
+  assert.match(resultPresentation, /No records in returned sample/);
+  assert.match(resultPresentation, /incomplete \? "No records in returned sample" : "Nothing open"/);
+  assert.match(resultPresentation, /additional records may exist/);
+  assert.match(resultPresentation, /Showing first/);
+});
+
 test("website and native pricing surfaces share truthful coverage semantics and comparison disclosure", async () => {
   const [website, webOverlay, nativeOverlay, pricing] = await Promise.all([
     readFile(new URL("../src/components/dashboard/command-pages.tsx", import.meta.url), "utf8"),
