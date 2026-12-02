@@ -12,7 +12,7 @@ import {
 } from "../src/lib/telemetry/database";
 import { handleTelemetryIngest, MAX_TELEMETRY_PAYLOAD_BYTES } from "../src/lib/telemetry/ingest";
 import { normalizeOtlpRecords } from "../src/lib/telemetry/normalize";
-import { decodeOtlpJson, decodeOtlpProtobuf } from "../src/lib/telemetry/otlp";
+import { decodeOtlpJson, decodeOtlpProtobuf, MAX_OTLP_LOG_RECORDS } from "../src/lib/telemetry/otlp";
 
 const now = "2026-09-11T12:00:00.000Z";
 const ingestKey = "unit-test-ingest-key";
@@ -567,6 +567,9 @@ function fixed64Field(number: number, value: bigint) { return [number << 3 | 1, 
 function anyString(value: string) { return stringField(1, value); }
 function anyInt(value: number) { return [...varint(3 << 3), ...varint(value)]; }
 function keyValue(key: string, value: number[]) { return [...stringField(1, key), ...bytesField(2, value)]; }
+function repeatedBytesField(number: number, count: number, value: number[] = []) {
+  return Array.from({ length: count }, () => bytesField(number, value)).flat();
+}
 
 test("binary OTLP protobuf payloads decode without Node-only protobuf dependencies", () => {
   const logRecord = [
@@ -583,6 +586,37 @@ test("binary OTLP protobuf payloads decode without Node-only protobuf dependenci
   assert.equal(records[0].body, "codex.sse_event");
   assert.equal(records[0].attributes.model, "gpt-binary");
   assert.equal(records[0].attributes.output_token_count, 9);
+});
+
+test("OTLP protobuf wrapper limits reject excessive resource, scope, and record messages", () => {
+  const excessiveResources = new Uint8Array(repeatedBytesField(1, MAX_OTLP_LOG_RECORDS + 1));
+  const excessiveScopes = new Uint8Array(bytesField(1, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS + 1)));
+  const excessiveRecords = new Uint8Array(bytesField(1, bytesField(2, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS + 1))));
+  const split = Math.floor(MAX_OTLP_LOG_RECORDS / 2);
+  const distributedScopes = new Uint8Array([
+    ...bytesField(1, repeatedBytesField(2, split)),
+    ...bytesField(1, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS - split + 1)),
+  ]);
+  const distributedRecords = new Uint8Array(bytesField(1, [
+    ...bytesField(2, repeatedBytesField(2, split)),
+    ...bytesField(2, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS - split + 1)),
+  ]));
+
+  assert.throws(() => decodeOtlpProtobuf(excessiveResources), /resource log limit/i);
+  assert.throws(() => decodeOtlpProtobuf(excessiveScopes), /scope log limit/i);
+  assert.throws(() => decodeOtlpProtobuf(excessiveRecords), /record limit/i);
+  assert.throws(() => decodeOtlpProtobuf(distributedScopes), /scope log limit/i);
+  assert.throws(() => decodeOtlpProtobuf(distributedRecords), /record limit/i);
+});
+
+test("OTLP protobuf wrapper limits preserve payloads exactly at each boundary", () => {
+  const maximumResources = new Uint8Array(repeatedBytesField(1, MAX_OTLP_LOG_RECORDS));
+  const maximumScopes = new Uint8Array(bytesField(1, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS)));
+  const maximumRecords = new Uint8Array(bytesField(1, bytesField(2, repeatedBytesField(2, MAX_OTLP_LOG_RECORDS))));
+
+  assert.deepEqual(decodeOtlpProtobuf(maximumResources), []);
+  assert.deepEqual(decodeOtlpProtobuf(maximumScopes), []);
+  assert.equal(decodeOtlpProtobuf(maximumRecords).length, MAX_OTLP_LOG_RECORDS);
 });
 
 test("Codex provider returns only typed materialized summaries for normal reads", async () => {
