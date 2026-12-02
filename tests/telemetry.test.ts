@@ -32,7 +32,8 @@ function jsonPayload(eventName = "codex.api_request") {
         scope: { name: "codex" },
         logRecords: [{
           timeUnixNano: "1789128000000000000",
-          body: anyValue(eventName),
+          eventName,
+          body: anyValue("private OTLP body must-never-appear"),
           attributes: [
             { key: "conversation.id", value: anyValue("session-1") },
             { key: "model", value: anyValue("gpt-test") },
@@ -157,7 +158,7 @@ test("OTLP JSON parsing and privacy normalization retain operational fields only
   assert.equal(events[0].inputTokens, 12);
   assert.deepEqual(events[0].unknownAttributeKeys, ["custom.safe-key"]);
   const serialized = JSON.stringify(events);
-  assert.doesNotMatch(serialized, /Bearer must-never-appear|private prompt|private output|unknown-value-must-not-be-stored/);
+  assert.doesNotMatch(serialized, /Bearer must-never-appear|private OTLP body|private prompt|private output|unknown-value-must-not-be-stored/);
   assert.doesNotMatch(serialized, /authorization|tool\.output|"prompt"/);
   assert.equal(events[0].redactedAttributeCount, 3);
 });
@@ -171,6 +172,24 @@ test("secret-shaped bodies and identifiers are not retained as event metadata", 
   assert.equal(events[0].eventName, "unknown");
   assert.equal(events[0].sessionId, undefined);
   assert.doesNotMatch(JSON.stringify(events), /github_pat_not-a-real-token/);
+});
+
+test("OTLP bodies map only exact reviewed operational event names", async () => {
+  const jsonCanary = "codex.json-private-prompt";
+  const protobufCanary = "codex.protobuf-private-output";
+  const jsonRecords = decodeOtlpJson({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ body: anyValue(jsonCanary) }] }] }] });
+  const protobufRecord = bytesField(5, anyString(protobufCanary));
+  const protobufPayload = new Uint8Array(bytesField(1, bytesField(2, bytesField(2, protobufRecord))));
+  const rejected = await normalizeOtlpRecords([...jsonRecords, ...decodeOtlpProtobuf(protobufPayload)], now);
+  assert.deepEqual(rejected.map((event) => event.eventName), ["unknown", "unknown"]);
+  assert.doesNotMatch(JSON.stringify(rejected), /json-private-prompt|protobuf-private-output/);
+
+  const [compatible, explicit] = await normalizeOtlpRecords([
+    { attributes: {}, body: "codex.api_request", resourceAttributes: {} },
+    { attributes: {}, body: jsonCanary, eventName: "codex.future_event", resourceAttributes: {} },
+  ], now);
+  assert.equal(compatible.eventName, "codex.api_request");
+  assert.equal(explicit.eventName, "codex.future_event");
 });
 
 test("MCP, network, approval, tool, and workspace dimensions map only when emitted", async () => {

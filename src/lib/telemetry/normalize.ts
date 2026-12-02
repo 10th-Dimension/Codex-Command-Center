@@ -17,6 +17,13 @@ const KNOWN_KEYS = new Set([
   "cache_write_token_count", "gen_ai.usage.cache_write.input_tokens", "reasoning_output_token_count", "reasoning_output_tokens", "codex.usage.reasoning_output_tokens", "reasoning_token_count", "tool_token_count", "reasoning_effort", "model_reasoning_effort",
   "agent_name", "provider_name", "originator", "app.version", "service.name", "service.version", "startup.phase", "startup.status", "terminal.type",
 ]);
+// Older Codex exporters use these fixed operational names as the log body.
+// Keep this exact: other bodies may contain prompt or tool-output content.
+const BODY_EVENT_NAME_ALLOWLIST = new Set([
+  "codex.api_request",
+  "codex.mcp_tool_call",
+  "codex.sse_event",
+]);
 
 export interface NormalizedTelemetryEvent {
   id: string; fingerprint: string; occurredAt: string; receivedAt: string; eventName: string; eventKind?: string; category: CodexTelemetryCategory;
@@ -120,8 +127,8 @@ export async function normalizeOtlpRecords(records: OtlpLogRecord[], receivedAt:
     // retaining them only inflates raw storage and can skew duration rollups.
     if (eventKind === "response.custom_tool_call_input.delta") continue;
     const named = identifier(record.eventName, 128) ?? identifier(first(a, ["event.name", "event_name"]), 128);
-    const body = typeof record.body === "string" && record.body.startsWith("codex.") ? record.body : undefined;
-    const candidate = named ?? identifier(body, 128) ?? eventKind;
+    const bodyEventName = typeof record.body === "string" && BODY_EVENT_NAME_ALLOWLIST.has(record.body) ? record.body : undefined;
+    const candidate = named ?? bodyEventName ?? eventKind;
     const eventName = candidate && /^[a-zA-Z0-9_.:/-]+$/.test(candidate) ? candidate : "unknown";
     const sessionId = identifier(first(a, ["conversation.id", "conversation_id", "session.id", "session_id"]));
     const threadId = identifier(first(a, ["thread.id", "thread_id"]));
