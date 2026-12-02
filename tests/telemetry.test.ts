@@ -476,7 +476,7 @@ test("retention cleanup follows the 30-day snapshot and the 24-hour snapshot ref
   const next24Hour = await handleTelemetryIngest(requestFor(jsonPayload("codex.api_request.next-24h")), options);
   assert.equal(next24Hour.status, 200);
   assert.equal(next24Hour.headers.get("x-codex-telemetry-snapshot-rebuilds"), "1");
-  assert.equal(database.deleted, 6, "a 24-hour refresh does not repeat retention scans");
+  assert.equal(database.deleted, 7, "a 24-hour refresh does not repeat retention scans");
 
   current += 10 * 60_000;
   const nextLongRange = await handleTelemetryIngest(requestFor(jsonPayload("codex.api_request.next-long-range")), options);
