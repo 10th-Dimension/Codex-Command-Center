@@ -62,7 +62,6 @@ class FakeD1 implements D1DatabaseLike {
   insertedValues: unknown[][] = [];
   statements: FakeStatement[] = [];
   deleted = 0;
-  lastDeleteCutoff?: string;
   queryResults?: D1ResultLike[];
   snapshotRows: Record<string, unknown>[] = [];
   rollupInsertCount = 0;
@@ -90,7 +89,7 @@ class FakeD1 implements D1DatabaseLike {
     if (sql.startsWith("INSERT INTO codex_rollup_")) this.rollupInsertCount += 1;
     if (sql.startsWith("INSERT INTO codex_snapshot_refresh_lease") || sql.startsWith("INSERT INTO codex_dashboard_snapshot")) return { success: true, meta: { changes: 1 } };
     if (statement.sql.includes("FROM codex_dashboard_snapshot")) return { success: true, results: this.snapshotRows };
-    if (sql.startsWith("DELETE")) { this.deleted += 1; if (statement.sql.includes("codex_telemetry_events")) this.rawDeleteCount += 1; this.lastDeleteCutoff = String(statement.values[0]); return { success: true, meta: { changes: 0 } }; }
+    if (sql.startsWith("DELETE")) { this.deleted += 1; if (statement.sql.includes("codex_telemetry_events")) this.rawDeleteCount += 1; return { success: true, meta: { changes: 0 } }; }
     return { success: true, results: [] };
   }
 }
@@ -424,23 +423,30 @@ test("ingestion batches writes, deduplicates retries, and runs retention cleanup
   assert.equal(second.headers.get("x-codex-telemetry-accepted"), "0");
   assert.equal(second.headers.get("x-codex-telemetry-duplicates"), "1");
   assert.equal(database.insertedValues.length, 1);
-  assert.equal(database.rawDeleteCount, 2, "one legacy and one compact cleanup are time-gated across duplicate requests");
+  assert.equal(database.rawDeleteCount, 3, "one legacy and two compact cleanup paths are time-gated across duplicate requests");
   const legacyDelete = database.statements.find((statement) => statement.sql.includes("DELETE FROM codex_telemetry_events INDEXED"));
-  const compactDelete = database.statements.find((statement) => statement.sql.includes("DELETE FROM codex_telemetry_events_compact"));
-  assert.ok(legacyDelete && compactDelete);
+  const compactDeletes = database.statements.filter((statement) => statement.sql.includes("DELETE FROM codex_telemetry_events_compact"));
+  const compactExpiredDelete = compactDeletes.find((statement) => statement.sql.includes("WHERE occurred_at < ?"));
+  const compactFutureDelete = compactDeletes.find((statement) => statement.sql.includes("WHERE occurred_at > ?"));
+  assert.ok(legacyDelete && compactExpiredDelete && compactFutureDelete);
+  assert.equal(compactDeletes.length, 2);
   assert.match(legacyDelete.sql, /INDEXED BY sqlite_autoindex_codex_telemetry_events_1/);
-  for (const rawDelete of [legacyDelete, compactDelete]) {
+  assert.match(legacyDelete.sql, /INDEXED BY idx_codex_telemetry_events_received_at/);
+  assert.match(legacyDelete.sql, /WHERE received_at < \?/);
+  assert.equal(legacyDelete.values[1], TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 2);
+  for (const rawDelete of compactDeletes) {
     assert.match(rawDelete.sql, /LIMIT \?/);
-    assert.equal(rawDelete.values[1], TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 2);
+    assert.doesNotMatch(rawDelete.sql, /received_at|idx_codex_telemetry_events_compact_received_at/);
+    assert.match(rawDelete.sql, /WHERE \(occurred_at,id\) IN\s*\(\s*SELECT occurred_at,id/);
   }
-  assert.match(legacyDelete.sql, /WHERE id IN\s*\(\s*SELECT id/);
-  assert.match(compactDelete.sql, /WHERE \(occurred_at,id\) IN\s*\(\s*SELECT occurred_at,id/);
+  assert.deepEqual(compactExpiredDelete.values, ["2026-08-12T12:00:00.000Z", TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 4]);
+  assert.deepEqual(compactFutureDelete.values, [now, TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 4]);
+  assert.equal([legacyDelete, ...compactDeletes].reduce((total, statement) => total + Number(statement.values[1]), 0), TELEMETRY_RETENTION_DELETE_BATCH_SIZE);
   const compactInsert = database.statements.find((statement) => statement.sql.includes("INSERT OR IGNORE INTO codex_telemetry_events_compact"));
   assert.ok(compactInsert);
   assert.match(compactInsert.sql, /NOT EXISTS \(SELECT 1 FROM codex_telemetry_events WHERE id=\?\)/);
   assert.ok(database.rollupInsertCount > 0);
   assert.equal(database.rollupInsertCount, rollupsAfterFirst, "duplicate delivery must not increment rollups");
-  assert.equal(database.lastDeleteCutoff, "2026-08-12T12:00:00.000Z");
   assert.equal(first.headers.get("x-codex-telemetry-ingest-requests"), "1");
   assert.equal(first.headers.get("x-codex-telemetry-snapshot-rebuilds"), "3");
   assert.equal(second.headers.get("x-codex-telemetry-snapshot-rebuilds"), "0");
@@ -458,25 +464,25 @@ test("retention cleanup follows the 30-day snapshot and the 24-hour snapshot ref
   const first = await handleTelemetryIngest(requestFor(jsonPayload()), options);
   assert.equal(first.status, 200);
   assert.equal(first.headers.get("x-codex-telemetry-snapshot-rebuilds"), "3");
-  assert.equal(database.deleted, 6, "first maintenance pass cleans four rollups and two raw tables");
+  assert.equal(database.deleted, 7, "first maintenance pass cleans four rollups and three bounded raw paths");
 
   current += 61_000;
   const nextMinute = await handleTelemetryIngest(requestFor(jsonPayload("codex.api_request.next-minute")), options);
   assert.equal(nextMinute.status, 200);
   assert.equal(nextMinute.headers.get("x-codex-telemetry-snapshot-rebuilds"), "0");
-  assert.equal(database.deleted, 6, "24-hour refresh must not repeat retention scans");
+  assert.equal(database.deleted, 7, "24-hour refresh must not repeat retention scans");
 
   current += 4 * 60_000;
   const next24Hour = await handleTelemetryIngest(requestFor(jsonPayload("codex.api_request.next-24h")), options);
   assert.equal(next24Hour.status, 200);
   assert.equal(next24Hour.headers.get("x-codex-telemetry-snapshot-rebuilds"), "1");
-  assert.equal(database.deleted, 6, "a 24-hour refresh does not repeat retention scans");
+  assert.equal(database.deleted, 7, "a 24-hour refresh does not repeat retention scans");
 
   current += 10 * 60_000;
   const nextLongRange = await handleTelemetryIngest(requestFor(jsonPayload("codex.api_request.next-long-range")), options);
   assert.equal(nextLongRange.status, 200);
   assert.equal(nextLongRange.headers.get("x-codex-telemetry-snapshot-rebuilds"), "3");
-  assert.equal(database.deleted, 12, "30-day refresh resumes bounded retention cleanup");
+  assert.equal(database.deleted, 14, "30-day refresh resumes bounded retention cleanup");
 });
 
 test("maintenance failures back off within an isolate without dropping subsequent ingests", async () => {
@@ -534,7 +540,7 @@ test("duplicate-only retries skip maintenance even when the maintenance interval
 
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
-  assert.equal(database.rawDeleteCount, 2);
+  assert.equal(database.rawDeleteCount, 3);
   assert.equal(second.headers.get("x-codex-telemetry-rollups"), "skipped-no-new-events");
   assert.equal(second.headers.get("x-codex-telemetry-rollup-upserts"), "0");
   assert.equal(second.headers.get("x-codex-telemetry-snapshot-rebuilds"), "0");
@@ -585,6 +591,29 @@ test("binary OTLP protobuf payloads decode without Node-only protobuf dependenci
   assert.equal(records[0].attributes.output_token_count, 9);
 });
 
+test("producer timestamps cannot lead trusted receipt time across OTLP encodings", async () => {
+  const futureJson = jsonPayload();
+  futureJson.resourceLogs[0].scopeLogs[0].logRecords[0].timeUnixNano = "253402300799000000000";
+  const protobufLogRecord = [
+    ...fixed64Field(11, BigInt("18000000000000000000")),
+    ...bytesField(5, anyString("codex.sse_event")),
+  ];
+  const protobufPayload = new Uint8Array(bytesField(1, bytesField(2, bytesField(2, protobufLogRecord))));
+
+  const [jsonEvent] = await normalizeOtlpRecords(decodeOtlpJson(futureJson), now);
+  const [protobufEvent] = await normalizeOtlpRecords(decodeOtlpProtobuf(protobufPayload), now);
+  const delayedAt = new Date(Date.parse(now) - 60 * 60_000).toISOString();
+  const [delayedEvent] = await normalizeOtlpRecords([{
+    timeUnixNano: BigInt(Date.parse(delayedAt)) * 1_000_000n,
+    attributes: {},
+    resourceAttributes: {},
+  }], now);
+
+  assert.equal(jsonEvent.occurredAt, now);
+  assert.equal(protobufEvent.occurredAt, now);
+  assert.equal(delayedEvent.occurredAt, delayedAt);
+});
+
 test("Codex provider returns only typed materialized summaries for normal reads", async () => {
   const database = new FakeD1();
   const payload = { schemaVersion: 1, range: "24h", generatedAt: now, sourceUpdatedAt: now,
@@ -627,7 +656,7 @@ test("ingestion exposes bounded write-amplification diagnostics without creating
   const response = await handleTelemetryIngest(requestFor(jsonPayload()), { database, ingestKey, retentionDays: 30, now: () => new Date(now) });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("x-codex-telemetry-accepted"), "1");
-  assert.equal(response.headers.get("x-codex-telemetry-d1-rows-written"), "16", "controlled metadata fixture includes three durable claims as well as raw, rollup, snapshot, and cleanup writes");
+  assert.equal(response.headers.get("x-codex-telemetry-d1-rows-written"), "17", "controlled metadata fixture includes three durable claims as well as raw, rollup, snapshot, and cleanup writes");
   assert.ok(Number(response.headers.get("x-codex-telemetry-rollup-upserts")) > 0);
   assert.equal(response.headers.get("x-codex-telemetry-ingest-requests"), "1");
   assert.equal(database.insertedValues.length, 1);
@@ -640,7 +669,7 @@ test("missing migration 0003 does not break ingest or trigger a raw analytics fa
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("x-codex-telemetry-accepted"), "1");
   assert.equal(response.headers.get("x-codex-telemetry-rollups"), "schema-unavailable");
-  assert.equal(database.rawDeleteCount, 2);
+  assert.equal(database.rawDeleteCount, 3);
 });
 
 test("D1 migration preserves deduplication, query indexes, and bounded raw-event schema", async () => {
@@ -674,6 +703,13 @@ test("compact telemetry migration preserves evidence while removing hot-path ind
   assert.match(migration, /DROP INDEX IF EXISTS idx_codex_telemetry_events_model_occurred_at/);
   assert.match(migration, /DROP INDEX IF EXISTS idx_codex_session_summary_last_seen/);
   assert.doesNotMatch(migration, /DROP TABLE|DELETE FROM|prompt|authorization|cookie|credential|secret|tool_output/i);
+});
+
+test("received-time retention migration indexes only legacy raw storage", async () => {
+  const migration = await readFile(new URL("../migrations/0007_received_at_retention.sql", import.meta.url), "utf8");
+  assert.match(migration, /idx_codex_telemetry_events_received_at[\s\S]+\(received_at ASC, id ASC\)/);
+  assert.doesNotMatch(migration, /CREATE INDEX[^;]+codex_telemetry_events_compact/);
+  assert.doesNotMatch(migration, /DROP\s|DELETE\s|UPDATE\s|INSERT\s/);
 });
 
 test("database analytics deduplicate terminal tool events by call hash and bound raw hydration", async () => {

@@ -81,18 +81,21 @@ export async function insertTelemetryEvents(database: D1DatabaseLike, events: No
 
 export async function deleteExpiredTelemetry(database: D1DatabaseLike, retentionDays: number, now: Date): Promise<D1MutationResult> {
   const cutoff = new Date(now.getTime() - retentionDays * 86_400_000).toISOString();
-  const perTableLimit = Math.floor(TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 2);
+  const upperBound = now.toISOString();
+  const legacyLimit = Math.floor(TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 2);
+  const compactExpiredLimit = Math.floor((TELEMETRY_RETENTION_DELETE_BATCH_SIZE - legacyLimit) / 2);
+  const compactFutureLimit = TELEMETRY_RETENTION_DELETE_BATCH_SIZE - legacyLimit - compactExpiredLimit;
   const results = await database.batch([
     database.prepare(`
       DELETE FROM codex_telemetry_events INDEXED BY sqlite_autoindex_codex_telemetry_events_1
       WHERE id IN (
         SELECT id
-        FROM codex_telemetry_events
-        WHERE occurred_at < ?
-        ORDER BY occurred_at ASC, id ASC
+        FROM codex_telemetry_events INDEXED BY idx_codex_telemetry_events_received_at
+        WHERE received_at < ?
+        ORDER BY received_at ASC, id ASC
         LIMIT ?
       )
-    `).bind(cutoff, perTableLimit),
+    `).bind(cutoff, legacyLimit),
     database.prepare(`
       DELETE FROM ${COMPACT_EVENTS_TABLE}
       WHERE (occurred_at,id) IN (
@@ -102,7 +105,17 @@ export async function deleteExpiredTelemetry(database: D1DatabaseLike, retention
         ORDER BY occurred_at ASC, id ASC
         LIMIT ?
       )
-    `).bind(cutoff, perTableLimit),
+    `).bind(cutoff, compactExpiredLimit),
+    database.prepare(`
+      DELETE FROM ${COMPACT_EVENTS_TABLE}
+      WHERE (occurred_at,id) IN (
+        SELECT occurred_at,id
+        FROM ${COMPACT_EVENTS_TABLE}
+        WHERE occurred_at > ?
+        ORDER BY occurred_at DESC, id DESC
+        LIMIT ?
+      )
+    `).bind(upperBound, compactFutureLimit),
   ]);
   if (results.some((result) => !result.success)) throw new Error("Telemetry retention cleanup failed.");
   const rowsWritten = results.some((result) => typeof result.meta?.rows_written === "number")

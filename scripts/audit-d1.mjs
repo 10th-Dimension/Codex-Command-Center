@@ -109,17 +109,32 @@ try {
       INSERT INTO codex_telemetry_events_compact (id,event_fingerprint,occurred_at,received_at,event_name,event_category,session_id,model,input_tokens,output_tokens,safe_attribute_keys_json,unknown_attribute_keys_json)
       SELECT 'expired-audit-'||n,'expired-fingerprint-'||n,datetime('now','-40 days'),datetime('now'),
         'codex.expired_event','api-request','expired-session-'||(n%20),'audit-model',1,1,'[]','[]' FROM seq`);
-  const retentionPlan = await query(`EXPLAIN QUERY PLAN DELETE FROM codex_telemetry_events_compact WHERE (occurred_at,id) IN (
-      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at < datetime('now','-30 days') ORDER BY occurred_at ASC, id ASC LIMIT 250
+  await query(`WITH ${digits},seq(n) AS (SELECT a.v+10*b.v+100*c.v+1000*d.v+10000*e.v FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e LIMIT 600)
+      INSERT INTO codex_telemetry_events_compact (id,event_fingerprint,occurred_at,received_at,event_name,event_category,session_id,model,input_tokens,output_tokens,safe_attribute_keys_json,unknown_attribute_keys_json)
+      SELECT 'future-audit-'||n,'future-fingerprint-'||n,datetime('now','+40 days'),datetime('now'),
+        'codex.future_event','api-request','future-session-'||(n%20),'audit-model',1,1,'[]','[]' FROM seq`);
+  const expiredRetentionPlan = await query(`EXPLAIN QUERY PLAN DELETE FROM codex_telemetry_events_compact WHERE (occurred_at,id) IN (
+      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at < datetime('now','-30 days') ORDER BY occurred_at ASC, id ASC LIMIT 125
     )`);
-  assert.ok(retentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at=\? AND id=\?\)/.test(String(row.detail))), "retention delete must target compact rows through the composite primary key");
-  assert.ok(retentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at<\?\)/.test(String(row.detail))), "retention selection must range over the occurred-at-leading primary key");
-  assert.ok(!retentionPlan.results.some((row) => /^SCAN codex_telemetry_events_compact$/i.test(String(row.detail))), "retention delete must not scan the compact raw table");
+  assert.ok(expiredRetentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at=\? AND id=\?\)/.test(String(row.detail))), "expired retention delete must target compact rows through the composite primary key");
+  assert.ok(expiredRetentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at<\?\)/.test(String(row.detail))), "expired retention selection must range over the occurred-at-leading primary key");
+  assert.ok(!expiredRetentionPlan.results.some((row) => /^SCAN codex_telemetry_events_compact$/i.test(String(row.detail))), "expired retention delete must not scan the compact raw table");
+  const futureRetentionPlan = await query(`EXPLAIN QUERY PLAN DELETE FROM codex_telemetry_events_compact WHERE (occurred_at,id) IN (
+      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at > datetime('now') ORDER BY occurred_at DESC, id DESC LIMIT 125
+    )`);
+  assert.ok(futureRetentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at=\? AND id=\?\)/.test(String(row.detail))), "future retention delete must target compact rows through the composite primary key");
+  assert.ok(futureRetentionPlan.results.some((row) => /PRIMARY KEY \(occurred_at>\?\)/.test(String(row.detail))), "future retention selection must range over the occurred-at-leading primary key");
+  assert.ok(!futureRetentionPlan.results.some((row) => /^SCAN codex_telemetry_events_compact$/i.test(String(row.detail))), "future retention delete must not scan the compact raw table");
   await query(`DELETE FROM codex_telemetry_events_compact WHERE (occurred_at,id) IN (
-      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at < datetime('now','-30 days') ORDER BY occurred_at ASC, id ASC LIMIT 250
+      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at < datetime('now','-30 days') ORDER BY occurred_at ASC, id ASC LIMIT 125
+    )`);
+  await query(`DELETE FROM codex_telemetry_events_compact WHERE (occurred_at,id) IN (
+      SELECT occurred_at,id FROM codex_telemetry_events_compact WHERE occurred_at > datetime('now') ORDER BY occurred_at DESC, id DESC LIMIT 125
     )`);
   const remainingExpired = await query("SELECT COUNT(*) AS remaining FROM codex_telemetry_events_compact WHERE occurred_at < datetime('now','-30 days')");
-  assert.equal(Number(remainingExpired.results[0]?.remaining), 350, "compact retention cleanup must delete only its bounded half-batch");
+  const remainingFuture = await query("SELECT COUNT(*) AS remaining FROM codex_telemetry_events_compact WHERE occurred_at > datetime('now')");
+  assert.equal(Number(remainingExpired.results[0]?.remaining), 475, "compact expired cleanup must delete only its bounded quarter-batch");
+  assert.equal(Number(remainingFuture.results[0]?.remaining), 475, "compact future cleanup must delete only its bounded quarter-batch");
 
   const payload = JSON.stringify({ schemaVersion: 1, range: "24h", generatedAt: new Date().toISOString(), summary: {}, trend: [], models: [], reasoningEfforts: [], sessions: [] });
   const quoted = `'${payload.replaceAll("'", "''")}'`;
@@ -218,7 +233,7 @@ try {
   console.log("Synthetic compact seed rows:", 100);
   console.log("Compact raw insert:", { ...cost(compactSeed), expected_structures_per_event: 1, table: "occurred_at-leading WITHOUT ROWID primary key" });
   console.log("Migration-boundary fingerprint deduplication: PASS");
-  console.log("Raw retention cleanup: two indexed 250-row primary-key half-batches, 500 rows maximum total, no compact outer table scan PASS");
+  console.log("Raw retention cleanup: one 250-row legacy half-batch plus two clustered 125-row compact quarter-batches, 500 rows maximum total, no compact table scan PASS");
   console.log("Visible forensic action: one indexed query, at most 26 candidates per generation; full 35-statement analytics reader remains separately available with a 50,000-event preflight and consistent 30-day bounds.");
   console.log("Overlay normal path:", { ...cost(overlay), returned_rows: overlay.results.length, raw_table_touched: false, returned_row_guard: "<=5 PASS" });
   console.log("Codex normal page:", { ...cost(codexPage), returned_rows: codexPage.results.length, raw_table_touched: false, returned_row_guard: "<=50 PASS" });

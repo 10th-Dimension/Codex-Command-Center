@@ -462,6 +462,13 @@ function parseSnapshot(row: SnapshotRow): CodexMaterializedSnapshot | undefined 
   try {
     const value = JSON.parse(row.payload_json) as CodexMaterializedSnapshot;
     if (value?.schemaVersion !== 1 || value.range !== row.range) return undefined;
+    const generatedAt = Date.parse(row.generated_at);
+    const afterGeneration = (timestamp: string) => {
+      const parsed = Date.parse(timestamp.length === 10 ? `${timestamp}T00:00:00.000Z` : timestamp);
+      return !Number.isFinite(parsed) || parsed > generatedAt;
+    };
+    if (!Number.isFinite(generatedAt) || value.trend.some((point) => afterGeneration(point.label)) ||
+      value.sessions.some((session) => afterGeneration(session.firstSeenAt) || afterGeneration(session.lastSeenAt))) return undefined;
     return { ...value, pricing: excludeCodexAutoReviewFromStoredPricing(value.pricing) };
   } catch {
     return undefined;
@@ -478,7 +485,7 @@ const hourlyQuery = (range: TelemetryRange) => `WITH windowed AS (
     SUM(CASE WHEN hour_start>=? THEN cache_write_samples ELSE 0 END) OVER() AS pricing_cache_write_samples,
     SUM(CASE WHEN hour_start>=? THEN output_tokens ELSE 0 END) OVER() AS pricing_output_tokens,
     SUM(CASE WHEN hour_start>=? THEN output_samples ELSE 0 END) OVER() AS pricing_output_samples
-  FROM codex_rollup_hourly WHERE hour_start>=?
+  FROM codex_rollup_hourly WHERE hour_start>=? AND hour_start<=?
 )
 SELECT ${range === "24h" ? "hour_start" : "substr(hour_start,1,10)"} AS label,
   SUM(event_count) AS event_count,SUM(input_tokens) AS input_tokens,SUM(input_samples) AS input_samples,
@@ -499,23 +506,25 @@ SELECT ${range === "24h" ? "hour_start" : "substr(hour_start,1,10)"} AS label,
 export async function buildMaterializedSnapshot(database: D1DatabaseLike, range: TelemetryRange, now: Date): Promise<CodexMaterializedSnapshot> {
   const cutoff = cutoffFor(range, now);
   const pricingCutoff = cutoffForCompleteModelHour(cutoff);
+  const upperBound = now.toISOString();
   const results = await database.batch([
-    database.prepare(hourlyQuery(range)).bind(pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, cutoff),
+    database.prepare(hourlyQuery(range)).bind(pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, pricingCutoff, cutoff, upperBound),
     database.prepare(`WITH grouped AS (
       SELECT model AS label,SUM(event_count) AS count,SUM(input_tokens) AS input_tokens,SUM(output_tokens) AS output_tokens,
         SUM(cached_tokens) AS cached_tokens,SUM(reasoning_tokens) AS reasoning_tokens,SUM(tool_tokens) AS tool_tokens,
         SUM(pricing_input_tokens) AS pricing_input_tokens,SUM(pricing_cached_tokens) AS pricing_cached_tokens,
         SUM(pricing_cache_write_tokens) AS pricing_cache_write_tokens,SUM(pricing_output_tokens) AS pricing_output_tokens,
         SUM(pricing_sample_count) AS pricing_sample_count,SUM(pricing_category_overlap_tokens) AS pricing_category_overlap_tokens
-      FROM codex_rollup_model_hourly WHERE hour_start>=? GROUP BY model
+      FROM codex_rollup_model_hourly WHERE hour_start>=? AND hour_start<=? GROUP BY model
     )
     SELECT *,COUNT(*) OVER() AS model_count,SUM(input_tokens+output_tokens) OVER() AS model_token_count
-    FROM grouped ORDER BY CASE WHEN label='codex-auto-review' THEN 0 ELSE 1 END,count DESC LIMIT 65`).bind(pricingCutoff),
-    database.prepare("SELECT reasoning_effort AS label,SUM(event_count) AS count FROM codex_rollup_reasoning_hourly WHERE hour_start>=? GROUP BY reasoning_effort ORDER BY count DESC LIMIT 8").bind(cutoff),
+    FROM grouped ORDER BY CASE WHEN label='codex-auto-review' THEN 0 ELSE 1 END,count DESC LIMIT 65`).bind(pricingCutoff, upperBound),
+    database.prepare("SELECT reasoning_effort AS label,SUM(event_count) AS count FROM codex_rollup_reasoning_hourly WHERE hour_start>=? AND hour_start<=? GROUP BY reasoning_effort ORDER BY count DESC LIMIT 8").bind(cutoff, upperBound),
     // Count through the covering time index once; fetch only the newest 20
     // complete rows. A window count forces every matching wide row into a sort.
-    database.prepare(`SELECT s.*,(SELECT COUNT(*) FROM codex_session_summary WHERE last_seen_at>=?) AS range_session_count
-      FROM codex_session_summary s WHERE last_seen_at>=? ORDER BY last_seen_at DESC LIMIT 20`).bind(cutoff, cutoff),
+    database.prepare(`SELECT s.*,(SELECT COUNT(*) FROM codex_session_summary WHERE last_seen_at>=? AND last_seen_at<=?) AS range_session_count
+      FROM codex_session_summary s WHERE last_seen_at>=? AND last_seen_at<=? ORDER BY last_seen_at DESC LIMIT 20`)
+      .bind(cutoff, upperBound, cutoff, upperBound),
   ]);
   if (results.length !== 4) throw new Error("Telemetry snapshot batch returned an unexpected result count.");
   const hourly = resultRows(results[0] as unknown as D1ResultLike<HourlyRow>);
@@ -654,11 +663,12 @@ export async function readMaterializedSnapshot(database: D1DatabaseLike, range: 
 
 export async function deleteExpiredRollups(database: D1DatabaseLike, now: Date): Promise<D1MutationResult> {
   const cutoff = new Date(now.getTime() - 31 * 86_400_000).toISOString();
+  const upperBound = now.toISOString();
   const results = await database.batch([
-    database.prepare("DELETE FROM codex_rollup_hourly WHERE hour_start<?").bind(cutoff),
-    database.prepare("DELETE FROM codex_rollup_model_hourly WHERE hour_start<?").bind(cutoff),
-    database.prepare("DELETE FROM codex_rollup_reasoning_hourly WHERE hour_start<?").bind(cutoff),
-    database.prepare("DELETE FROM codex_session_summary WHERE last_seen_at<?").bind(cutoff),
+    database.prepare("DELETE FROM codex_rollup_hourly WHERE hour_start<? OR hour_start>?").bind(cutoff, upperBound),
+    database.prepare("DELETE FROM codex_rollup_model_hourly WHERE hour_start<? OR hour_start>?").bind(cutoff, upperBound),
+    database.prepare("DELETE FROM codex_rollup_reasoning_hourly WHERE hour_start<? OR hour_start>?").bind(cutoff, upperBound),
+    database.prepare("DELETE FROM codex_session_summary WHERE last_seen_at<? OR last_seen_at>?").bind(cutoff, upperBound),
   ]);
   if (results.some((result) => !result.success)) throw new Error("Telemetry rollup retention cleanup failed.");
   const rowsWritten = results.some((result) => typeof result.meta?.rows_written === "number")
