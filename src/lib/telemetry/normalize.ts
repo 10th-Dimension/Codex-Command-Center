@@ -55,7 +55,12 @@ function occurredAt(value: bigint | undefined, fallback: string) {
   const millis = value / 1_000_000n;
   if (millis > 8_640_000_000_000_000n) return fallback;
   const date = new Date(Number(millis));
-  return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
+  const receivedMillis = Date.parse(fallback);
+  if (Number.isNaN(date.getTime()) || !Number.isFinite(receivedMillis)) return fallback;
+  // Delayed and replayed telemetry may legitimately be old. Producer clocks
+  // may not lead the trusted receipt clock; clamp any positive skew so event
+  // time cannot create future storage or dashboard buckets.
+  return date.getTime() > receivedMillis ? fallback : date.toISOString();
 }
 function includesAny(value: string, terms: string[]) { return terms.some((term) => value.includes(term)); }
 function classify(x: { identity: string; severity?: string; severityNumber?: number; error?: string; startup?: string; approval?: string; mcp?: string; tool?: string; hasUsage: boolean; model?: string }): CodexTelemetryCategory {

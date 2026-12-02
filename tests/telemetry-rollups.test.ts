@@ -4,7 +4,7 @@ import test from "node:test";
 
 import type { D1DatabaseLike, D1PreparedStatementLike, D1ResultLike } from "../src/lib/telemetry/database";
 import type { NormalizedTelemetryEvent } from "../src/lib/telemetry/normalize";
-import { applyTelemetryRollups, buildMaterializedSnapshot, groupTelemetryRollups, readMaterializedSnapshot, refreshStaleMaterializedSnapshots, writeMaterializedSnapshot } from "../src/lib/telemetry/rollups";
+import { applyTelemetryRollups, buildMaterializedSnapshot, deleteExpiredRollups, groupTelemetryRollups, readMaterializedSnapshot, refreshStaleMaterializedSnapshots, writeMaterializedSnapshot } from "../src/lib/telemetry/rollups";
 
 const now = new Date("2026-09-13T12:00:00.000Z");
 
@@ -136,10 +136,44 @@ test("materialized snapshots preserve measured missingness, averages, bounds, an
   assert.ok(write);
   assert.ok(String(write.values[3]).length < 262_144);
   const trendRead = database.statements.find((statement) => statement.sql.includes("FROM codex_rollup_hourly"));
+  const modelRead = database.statements.find((statement) => statement.sql.includes("FROM codex_rollup_model_hourly"));
+  const reasoningRead = database.statements.find((statement) => statement.sql.includes("FROM codex_rollup_reasoning_hourly"));
+  const sessionRead = database.statements.find((statement) => statement.sql.includes("FROM codex_session_summary"));
   assert.ok(trendRead);
-  assert.match(trendRead.sql, /WHERE hour_start>=\?/);
+  assert.ok(modelRead && reasoningRead && sessionRead);
+  for (const statement of [trendRead, modelRead, reasoningRead]) {
+    assert.match(statement.sql, /hour_start>=\? AND hour_start<=\?/);
+    assert.equal(statement.values.at(-1), now.toISOString());
+  }
+  assert.match(sessionRead.sql, /last_seen_at>=\? AND last_seen_at<=\?/g);
+  assert.deepEqual(sessionRead.values, ["2026-09-12T12:00:00.000Z", now.toISOString(), "2026-09-12T12:00:00.000Z", now.toISOString()]);
   assert.match(trendRead.sql, /LIMIT 744/);
   assert.doesNotMatch(trendRead.sql, /codex_telemetry_events/);
+});
+
+test("stored snapshots with future timeline data are unavailable while bounded snapshots remain readable", async () => {
+  const database = new SnapshotD1();
+  const snapshot = await buildMaterializedSnapshot(database, "24h", now);
+  database.existingSnapshots = [{
+    range: "24h",
+    generated_at: now.toISOString(),
+    payload_json: JSON.stringify({ ...snapshot, trend: [{ ...snapshot.trend[0], label: "9999-12-31T23:00:00.000Z" }] }),
+  }];
+  assert.equal(await readMaterializedSnapshot(database, "24h"), undefined);
+
+  database.existingSnapshots[0].payload_json = JSON.stringify(snapshot);
+  assert.equal((await readMaterializedSnapshot(database, "24h"))?.summary.events, 3);
+});
+
+test("rollup retention removes expired and future aggregate state", async () => {
+  const database = new SnapshotD1();
+  await deleteExpiredRollups(database, now);
+  const cleanup = database.statements.slice(-4);
+  assert.equal(cleanup.length, 4);
+  for (const statement of cleanup) {
+    assert.match(statement.sql, /WHERE (?:hour_start|last_seen_at)<\? OR (?:hour_start|last_seen_at)>\?/);
+    assert.equal(statement.values[1], now.toISOString());
+  }
 });
 
 test("materialized snapshot keeps the newest observed model and reasoning first", async () => {
@@ -178,7 +212,7 @@ test("pricing snapshot aligns scalar and model rollups to the same complete-hour
   assert.ok(hourlyRead && modelRead);
   assert.deepEqual(hourlyRead.values.slice(0, 8), Array(8).fill(completeHourCutoff));
   assert.equal(hourlyRead.values[8], cutoff);
-  assert.deepEqual(modelRead.values, [completeHourCutoff]);
+  assert.deepEqual(modelRead.values, [completeHourCutoff, new Date("2026-09-13T12:43:00.000Z").toISOString()]);
   assert.equal(snapshot.pricing?.observedTokenCount, 120);
   assert.equal(snapshot.pricing?.modelAttributedTokenCount, 120);
   assert.equal(snapshot.pricing?.pricedTokenCount, 120);

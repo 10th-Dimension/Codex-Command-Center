@@ -431,8 +431,12 @@ test("ingestion batches writes, deduplicates retries, and runs retention cleanup
   assert.match(legacyDelete.sql, /INDEXED BY sqlite_autoindex_codex_telemetry_events_1/);
   for (const rawDelete of [legacyDelete, compactDelete]) {
     assert.match(rawDelete.sql, /LIMIT \?/);
+    assert.match(rawDelete.sql, /WHERE received_at < \?/);
+    assert.doesNotMatch(rawDelete.sql, /WHERE occurred_at < \?/);
     assert.equal(rawDelete.values[1], TELEMETRY_RETENTION_DELETE_BATCH_SIZE / 2);
   }
+  assert.match(legacyDelete.sql, /INDEXED BY idx_codex_telemetry_events_received_at/);
+  assert.match(compactDelete.sql, /INDEXED BY idx_codex_telemetry_events_compact_received_at/);
   assert.match(legacyDelete.sql, /WHERE id IN\s*\(\s*SELECT id/);
   assert.match(compactDelete.sql, /WHERE \(occurred_at,id\) IN\s*\(\s*SELECT occurred_at,id/);
   const compactInsert = database.statements.find((statement) => statement.sql.includes("INSERT OR IGNORE INTO codex_telemetry_events_compact"));
@@ -585,6 +589,29 @@ test("binary OTLP protobuf payloads decode without Node-only protobuf dependenci
   assert.equal(records[0].attributes.output_token_count, 9);
 });
 
+test("producer timestamps cannot lead trusted receipt time across OTLP encodings", async () => {
+  const futureJson = jsonPayload();
+  futureJson.resourceLogs[0].scopeLogs[0].logRecords[0].timeUnixNano = "253402300799000000000";
+  const protobufLogRecord = [
+    ...fixed64Field(11, BigInt("18000000000000000000")),
+    ...bytesField(5, anyString("codex.sse_event")),
+  ];
+  const protobufPayload = new Uint8Array(bytesField(1, bytesField(2, bytesField(2, protobufLogRecord))));
+
+  const [jsonEvent] = await normalizeOtlpRecords(decodeOtlpJson(futureJson), now);
+  const [protobufEvent] = await normalizeOtlpRecords(decodeOtlpProtobuf(protobufPayload), now);
+  const delayedAt = new Date(Date.parse(now) - 60 * 60_000).toISOString();
+  const [delayedEvent] = await normalizeOtlpRecords([{
+    timeUnixNano: BigInt(Date.parse(delayedAt)) * 1_000_000n,
+    attributes: {},
+    resourceAttributes: {},
+  }], now);
+
+  assert.equal(jsonEvent.occurredAt, now);
+  assert.equal(protobufEvent.occurredAt, now);
+  assert.equal(delayedEvent.occurredAt, delayedAt);
+});
+
 test("Codex provider returns only typed materialized summaries for normal reads", async () => {
   const database = new FakeD1();
   const payload = { schemaVersion: 1, range: "24h", generatedAt: now, sourceUpdatedAt: now,
@@ -674,6 +701,13 @@ test("compact telemetry migration preserves evidence while removing hot-path ind
   assert.match(migration, /DROP INDEX IF EXISTS idx_codex_telemetry_events_model_occurred_at/);
   assert.match(migration, /DROP INDEX IF EXISTS idx_codex_session_summary_last_seen/);
   assert.doesNotMatch(migration, /DROP TABLE|DELETE FROM|prompt|authorization|cookie|credential|secret|tool_output/i);
+});
+
+test("received-time retention migration covers both raw-event generations", async () => {
+  const migration = await readFile(new URL("../migrations/0007_received_at_retention.sql", import.meta.url), "utf8");
+  assert.match(migration, /idx_codex_telemetry_events_received_at[\s\S]+\(received_at ASC, id ASC\)/);
+  assert.match(migration, /idx_codex_telemetry_events_compact_received_at[\s\S]+\(received_at ASC, occurred_at ASC, id ASC\)/);
+  assert.doesNotMatch(migration, /DROP\s|DELETE\s|UPDATE\s|INSERT\s/);
 });
 
 test("database analytics deduplicate terminal tool events by call hash and bound raw hydration", async () => {
