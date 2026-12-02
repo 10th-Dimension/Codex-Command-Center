@@ -1,5 +1,7 @@
 export const MAX_OTLP_LOG_RECORDS = 500;
 export const MAX_OTLP_ATTRIBUTES = 100;
+const MAX_OTLP_RESOURCE_LOGS = MAX_OTLP_LOG_RECORDS;
+const MAX_OTLP_SCOPE_LOGS = MAX_OTLP_LOG_RECORDS;
 
 export interface OtlpLogRecord {
   attributes: Record<string, unknown>;
@@ -207,17 +209,24 @@ function parseScopeLogs(bytes: Uint8Array, resourceAttributes: Record<string, un
         if (scopeField.number === 1 && scopeField.wireType === 2) scopeName = scope.string();
         else scope.skip(scopeField.wireType);
       }
-    } else if (current.number === 2 && current.wireType === 2) recordPayloads.push(reader.lengthDelimited());
+    } else if (current.number === 2 && current.wireType === 2) {
+      if (records.length + recordPayloads.length >= MAX_OTLP_LOG_RECORDS) throw new Error("OTLP log record limit exceeded.");
+      recordPayloads.push(reader.lengthDelimited());
+    }
     else reader.skip(current.wireType);
   }
 
   for (const payload of recordPayloads) {
-    if (records.length >= MAX_OTLP_LOG_RECORDS) throw new Error("OTLP log record limit exceeded.");
     records.push(parseLogRecord(payload, resourceAttributes, scopeName));
   }
 }
 
-function parseResourceLogs(bytes: Uint8Array, records: OtlpLogRecord[]) {
+interface ProtobufParseState {
+  resourceLogs: number;
+  scopeLogs: number;
+}
+
+function parseResourceLogs(bytes: Uint8Array, records: OtlpLogRecord[], state: ProtobufParseState) {
   const reader = new ProtobufReader(bytes);
   const scopePayloads: Uint8Array[] = [];
   let resourceAttributes: Record<string, unknown> = {};
@@ -225,7 +234,11 @@ function parseResourceLogs(bytes: Uint8Array, records: OtlpLogRecord[]) {
   while (!reader.done) {
     const current = field(reader);
     if (current.number === 1 && current.wireType === 2) resourceAttributes = parseAttributes(reader.lengthDelimited());
-    else if (current.number === 2 && current.wireType === 2) scopePayloads.push(reader.lengthDelimited());
+    else if (current.number === 2 && current.wireType === 2) {
+      if (state.scopeLogs >= MAX_OTLP_SCOPE_LOGS) throw new Error("OTLP scope log limit exceeded.");
+      state.scopeLogs += 1;
+      scopePayloads.push(reader.lengthDelimited());
+    }
     else reader.skip(current.wireType);
   }
 
@@ -235,9 +248,14 @@ function parseResourceLogs(bytes: Uint8Array, records: OtlpLogRecord[]) {
 export function decodeOtlpProtobuf(bytes: Uint8Array) {
   const reader = new ProtobufReader(bytes);
   const records: OtlpLogRecord[] = [];
+  const state: ProtobufParseState = { resourceLogs: 0, scopeLogs: 0 };
   while (!reader.done) {
     const current = field(reader);
-    if (current.number === 1 && current.wireType === 2) parseResourceLogs(reader.lengthDelimited(), records);
+    if (current.number === 1 && current.wireType === 2) {
+      if (state.resourceLogs >= MAX_OTLP_RESOURCE_LOGS) throw new Error("OTLP resource log limit exceeded.");
+      state.resourceLogs += 1;
+      parseResourceLogs(reader.lengthDelimited(), records, state);
+    }
     else reader.skip(current.wireType);
   }
   return records;
